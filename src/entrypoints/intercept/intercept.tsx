@@ -11,9 +11,15 @@ import { type Signal, createSignal } from 'solid-js';
 
 const browser = getBrowser();
 
-const token = Math.floor(Math.random() * 1000000);
+// Route requests can overlap in an SPA. Accept only the newest response.
+let requestToken = 1;
 
 const sendMessage = (message: ToServiceWorkerMessage) => browser.runtime.sendMessage(message);
+
+const requestSiteDetails = () => {
+	requestToken++;
+	sendMessage({ type: 'requestSiteDetails', path: window.location.pathname, token: requestToken });
+};
 
 type RegionState = {
 	config: Region;
@@ -43,6 +49,24 @@ let state: ContentScriptState = {
 		id: createSignal<Theme | null>(null),
 	}
 };
+
+const removeMatchingContent = () => {
+	for (const region of state.regions.values()) {
+		if (!region.enabled || isSnoozing()) continue;
+		for (const selector of region.config.selectors) {
+			try {
+				document.querySelectorAll(selector).forEach(element => element.remove());
+			} catch (error) {
+				console.warn('NFE: invalid removal selector', selector, error);
+			}
+		}
+	}
+};
+
+// Sites often recreate feed nodes after route changes or while rendering. Keep
+// applying DOM removal to newly rendered content, including on SPA navigation.
+const removalObserver = new MutationObserver(removeMatchingContent);
+removalObserver.observe(document, { childList: true, subtree: true });
 
 function createOverlay(el: Element, bounds: DOMRect, position: string, zIndex: number) {
 	const overlay = document.createElement('div');
@@ -143,42 +167,24 @@ setInterval(() => {
 	if (path != window.location.pathname) {
 		path = window.location.pathname;
 
-		sendMessage({
-			type: 'requestSiteDetails',
-			path: window.location.pathname,
-			token
-		});
+		requestSiteDetails();
 	}
 }, 15);
 
-const setCss = async (css: string | null) => {
-	if (css === state.injectedCss) {
-		return;
-	}
-
-	let oldCss = state.injectedCss;
-
-	// Inject new css to avoid flashing content
-	if (css != null) {
+let cssUpdateQueue = Promise.resolve();
+const setCss = (css: string | null) => {
+	cssUpdateQueue = cssUpdateQueue.then(async () => {
+		if (css === state.injectedCss) return;
+		const oldCss = state.injectedCss;
+		if (css != null) await sendMessage({ type: 'injectCss', css });
+		if (oldCss != null) await sendMessage({ type: 'removeCss', css: oldCss });
 		state.injectedCss = css;
-
-		const injected = await sendMessage({ type: 'injectCss', css });
-	} else {
-		state.injectedCss = null;
-	}
-
-	// Remove any existing css
-	if (oldCss != null) {
-		const removed = await sendMessage({ type: 'removeCss', css: oldCss });
-	}
-}
+	});
+	return cssUpdateQueue;
+};
 
 const endSnooze = () => {
-	sendMessage({
-		type: 'requestSiteDetails',
-		path: window.location.pathname,
-		token
-	});
+	requestSiteDetails();
 	state.snoozeTimer = undefined;
 }
 
@@ -227,14 +233,10 @@ const patchState = (regions: DesiredRegionState[]) => {
 	// Scan all active regions and delete or update them
 	for (const [id, activeRegion] of state.regions.entries()) {
 		// Delete regions that no longer exist
-		if (!seenRegions.has(activeRegion.config.id)) {
-			if (activeRegion.injectedElement ) {
-				activeRegion.injectedElement.parentElement?.removeChild(activeRegion.injectedElement);
-				state.regions.delete(id);
-
-				// Done with the region, we won't see it again
-				continue;
-			}
+		if (!seenRegions.has(id)) {
+			activeRegion.injectedElement?.remove();
+			state.regions.delete(id);
+			continue;
 		}
 
 		if (activeRegion.injectedElement == null && activeRegion.config.inject != null && !state.hideQuotes) {
@@ -250,13 +252,14 @@ const patchState = (regions: DesiredRegionState[]) => {
 		}
 	}
 
+	removeMatchingContent();
 	setCss(css);
 }
 
 const isRegionBlockActive = (region: RegionState) => region.enabled && !isSnoozing()
 
 browser.runtime.onMessage.addListener(async (msg: FromServiceWorkerMessage) => {
-	if (msg.type == 'nfe#siteDetails' && msg.token === token) {
+	if (msg.type == 'nfe#siteDetails' && msg.token === requestToken) {
 		if (msg.snoozeUntil != null && msg.snoozeUntil > Date.now()) {
 			setSnoozeTimer(msg.snoozeUntil);
 		} else {
@@ -272,11 +275,7 @@ browser.runtime.onMessage.addListener(async (msg: FromServiceWorkerMessage) => {
 	}
 
 	if (msg.type === 'nfe#optionsUpdated') {
-		sendMessage({
-			type: 'requestSiteDetails',
-			path: window.location.pathname,
-			token
-		});
+		requestSiteDetails();
 	}
 })
 
@@ -290,11 +289,9 @@ const pingServiceWorker = () => {
 		return;
 	}
 
-	sendMessage({
-		type: 'requestSiteDetails',
-		path: window.location.pathname,
-		token
-	});
+	// Retry the same request identity; incrementing it here would invalidate
+	// each response before it has a chance to arrive.
+	sendMessage({ type: 'requestSiteDetails', path: window.location.pathname, token: requestToken });
 
 	setTimeout(pingServiceWorker, 10);
 }

@@ -105,7 +105,9 @@ export const isEnabledPath = (site: Site, path: string): boolean => {
 const cssForType = (type: Region['type']): string => {
 	switch (type) {
 		case 'remove':
-			return 'display: none !important;';
+			// Removal is performed by the content script so the DOM nodes are
+			// actually discarded instead of merely hidden with CSS.
+			return '';
 		case 'hide':
 			return 'opacity: 0.1 !important; filter: blur(32px) !important; pointer-events: none !important;';
 		case 'dull':
@@ -194,7 +196,7 @@ const handleMessage = async (msg: ToServiceWorkerMessage, sender: MessageSender)
 					const enabled = siteOptions.regionEnabledOverride[region.id] ?? region.default ?? true;
 
 					const selector = region.selectors.map(sanitizeSelector).join(',');
-					return { config: region, css: `${selector} { ${cssForType(region.type)} }`, enabled } ;
+					return { config: region, css: null, enabled };
 				});
 
 			const theme = siteOptions.theme ?? 'light';
